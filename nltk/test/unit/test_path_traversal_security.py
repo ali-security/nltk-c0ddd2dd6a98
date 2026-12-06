@@ -346,9 +346,10 @@ class TestPerceptronSaveSquat:
         t.classes = {"NN", "DT"}
         return t
 
-    def test_benign_save_is_private_and_roundtrips(self):
-        base = tempfile.mkdtemp()
-        loc = os.path.join(base, "model_dir")
+    def test_benign_save_is_private_and_roundtrips(self, restricted_sandbox):
+        # The destination must be inside an allowed data root: the shared Linux
+        # /tmp is not one, and save_to_json no longer widens the sandbox.
+        loc = os.path.join(restricted_sandbox, "model_dir")
         t = self._tagger()
         t.save_to_json(lang="eng", loc=loc)
         files = os.listdir(loc)
@@ -356,6 +357,19 @@ class TestPerceptronSaveSquat:
         for f in files:
             # written model must not be group-/world-readable (CWE-377/378)
             assert (os.stat(os.path.join(loc, f)).st_mode & 0o077) == 0
+        from nltk.tag.perceptron import PerceptronTagger
+
+        reloaded = PerceptronTagger(load=False)
+        reloaded.load_from_json("eng", loc)
+        assert reloaded.tagdict == t.tagdict
+
+    def test_outside_save_location_is_refused(self, sandbox):
+        # GHSA-8mgp-746c-j5xp: a caller-chosen loc outside the data roots must
+        # not become an arbitrary write (nor be authorized for reading back).
+        loc = sandbox / "model_dir"
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=str(loc))
+        assert not loc.exists()
 
     def test_symlinked_save_location_is_refused(self):
         # The default save dir is a guessable name in a shared temp dir; a local

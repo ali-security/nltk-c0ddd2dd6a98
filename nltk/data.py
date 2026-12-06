@@ -38,6 +38,7 @@ import os
 import pickle
 import re
 import sys
+import tempfile
 import textwrap
 import urllib.request
 import zipfile
@@ -49,8 +50,10 @@ from urllib.parse import unquote
 from urllib.request import url2pathname
 
 from nltk.pathsec import ZipFile
+from nltk.pathsec import is_private_dir as _is_private_dir
 from nltk.pathsec import open as _secure_open
 from nltk.pathsec import urlopen as _secure_urlopen
+from nltk.pathsec import validate_path as _validate_path
 
 # Reject unsafe no-protocol paths: traversal segments, trailing '..', absolute paths,
 # backslashes, Windows drive letters. Use a raw-string pattern and do not anchor only
@@ -875,6 +878,59 @@ def find(resource_name, paths=None):
     sep = "*" * 70
     resource_not_found = f"\n{sep}\n{msg}\n{sep}\n"
     raise LookupError(resource_not_found)
+
+
+def make_staging_dir(prefix="nltk_"):
+    """
+    Create a fresh private directory for NLTK's own output, inside a data root.
+
+    NLTK's model-saving helpers use this instead of a guessable name in the
+    shared system temp dir (``/tmp/...``), which another local user could
+    pre-create or symlink to redirect or read the write (CWE-377/378), and which
+    the pathsec sandbox refuses anyway on Linux. The directory is created by
+    :func:`tempfile.mkdtemp` (mode 0700, unpredictable name) under the first
+    entry of ``nltk.data.path`` that is inside the sandbox, writable and private
+    to the current user, so a model saved there can be read back without any
+    widening of ``nltk.data.path`` (GHSA-8mgp-746c-j5xp).
+
+    :param prefix: a name fragment for the new directory. It is concatenated
+        onto the data root by ``mkdtemp``, so path separators and NUL are
+        refused: a ``..`` inside it would place the directory outside the root.
+    :type prefix: str
+    :return: the absolute path of the new directory.
+    :rtype: str
+    :raise ValueError: if *prefix* is not a plain name fragment.
+    :raise PermissionError: if no in-sandbox data root is writable.
+    """
+    prefix = str(prefix)
+    if (
+        "\x00" in prefix
+        or "/" in prefix
+        or "\\" in prefix
+        or os.sep in prefix
+        or (os.altsep and os.altsep in prefix)
+    ):
+        raise ValueError(
+            f"Invalid staging directory prefix {prefix!r}: must be a single "
+            "filename fragment (no path separators or NUL)"
+        )
+    for root in path:
+        base = os.path.expanduser(str(getattr(root, "path", root)))
+        try:
+            # Confirm the base is inside the sandbox before anything is created.
+            _validate_path(base, context="make_staging_dir")
+            os.makedirs(base, exist_ok=True)
+            # A shared, group-/world-writable root could let another local user
+            # tamper with the staged directory, so only a private one is used.
+            if not _is_private_dir(base):
+                continue
+            return os.path.abspath(tempfile.mkdtemp(prefix=prefix, dir=base))
+        except (OSError, ValueError):
+            continue
+    raise PermissionError(
+        "No writable in-sandbox NLTK data root to stage output in; add a private, "
+        "writable directory to nltk.data.path or pass an explicit destination."
+    )
 
 
 def retrieve(resource_url, filename=None, verbose=True):
