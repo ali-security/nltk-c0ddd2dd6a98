@@ -28,6 +28,7 @@ import os
 
 import pytest
 
+import nltk.pathsec as pathsec
 from nltk.pathsec import (
     validate_model_resource,
     validate_tool_dir,
@@ -103,6 +104,31 @@ def test_validate_tool_path_accepts_a_nonexistent_write_target_in_root(
 def test_validate_tool_path_refuses_option_traversal_and_nul(bad):
     with pytest.raises((PermissionError, ValueError)):
         validate_tool_path(bad, context="test")
+
+
+def test_non_posix_tool_path_branch_refuses_a_hardlink(pathsec_sandbox, monkeypatch):
+    """The tool-path open check has a stat-only branch off POSIX; it must
+    refuse a multiply-linked file like the fstat branch does (the weka -l
+    read of a hardlinked model was accepted on Windows without it)."""
+    root, _ = pathsec_sandbox
+    real = str(root / "model.bin")
+    with open(real, "wb") as f:
+        f.write(b"m")
+    hard = str(root / "alias.bin")
+    absent = str(root / "absent")
+    try:
+        os.link(real, hard)
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("hardlinks unavailable here")
+    # Scope the os.name override to the probes: pathlib and pytest consult
+    # os.name at runtime, so it must not leak into fixture teardown.
+    with monkeypatch.context() as m:
+        m.setattr(pathsec.os, "name", "nt")
+        with pytest.raises(PermissionError, match="multiply-linked"):
+            pathsec._reject_unsafe_open(hard, "test", must_exist=True)
+        os.unlink(hard)
+        pathsec._reject_unsafe_open(real, "test", must_exist=True)  # single link
+        pathsec._reject_unsafe_open(absent, "test", must_exist=False)
 
 
 # validate_model_resource
