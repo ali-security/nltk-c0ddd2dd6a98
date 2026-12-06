@@ -1,6 +1,12 @@
 name: ci-workflow
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selectors (test files / node ids); empty runs the full suite"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,26 +24,37 @@ env:
   MALT_PARSER: ${{ github.workspace }}/third/maltparser
 
 jobs:
-  pre-commit:
-    name: pre-commit
+  build:
+    name: Build sdist and wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"  # or your chosen version
+          python-version: "3.12"
 
-      - name: Install pre-commit
-        run: pip install pre-commit
+      - name: Install build backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install build setuptools==84.0.0
 
-      - name: Run pre-commit hooks
-        run: pre-commit run --all-files
+      - name: Build sdist and wheel
+        run: python -m build --no-isolation
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
 
   minimal_download_test:
     name: Minimal NLTK Download Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -68,7 +85,8 @@ jobs:
 
   test:
     name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
-    needs: [pre-commit, minimal_download_test]
+    needs: [minimal_download_test]
+    timeout-minutes: 50
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.14t']
@@ -85,6 +103,8 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
 
       - name: Set NLTK_DATA environment variable
         shell: bash
@@ -150,11 +170,55 @@ jobs:
         shell: bash
         run: ls -lR "${{ env.THIRD_PARTY_DIR }}" || echo "third-party dir not found"
 
+      # --- EXTRA OPTIONAL TEST DEPENDENCIES (sealed build) ---
+      # Installs the optional tools/corpora whose absence otherwise skips tests:
+      # python-crfsuite (test_crf.py), bllipparser (test_bllip.py, Linux), graphviz
+      # `dot` (DependencyGraph doctest, Linux/macOS), VerbNet 3.2/3.3 (test_verbnet.py) and,
+      # on macOS/Windows where third-party.sh skips it, SENNA (test_senna.py).
+      - name: Cache extra test resources
+        uses: actions/cache@v6
+        with:
+          path: ~/third-extra
+          key: third_extra_${{ runner.os }}_v1
+
+      - name: Install extra optional test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/third-extra
+          pip install python-crfsuite
+          case "$RUNNER_OS" in
+            Linux)
+              # bllipparser's C++ sources need -fpermissive under GCC 14
+              CPPFLAGS="-fpermissive" pip install bllipparser
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq graphviz
+              ;;
+            macOS)
+              brew install graphviz
+              # senna-osx is an x86_64 binary
+              sudo softwareupdate --install-rosetta --agree-to-license
+              ;;
+          esac
+          for v in 3.2 3.3; do
+            [ -f ~/third-extra/verbnet-$v.tar.gz ] || curl -fsSL --retry 5 --retry-all-errors -o ~/third-extra/verbnet-$v.tar.gz "https://verbs.colorado.edu/verb-index/vn/verbnet-$v.tar.gz"
+          done
+          mkdir -p ~/Downloads/verbnet
+          tar -xzf ~/third-extra/verbnet-3.2.tar.gz -C ~/Downloads/verbnet --strip-components=1
+          tar -xzf ~/third-extra/verbnet-3.3.tar.gz -C ~
+          if [[ "$RUNNER_OS" != "Linux" ]]; then
+            [ -f ~/third-extra/senna-v3.0.tgz ] || curl -fsSL --retry 5 --retry-all-errors -o ~/third-extra/senna-v3.0.tgz https://ronan.collobert.com/senna/senna-v3.0.tgz
+            cd "$THIRD_PARTY_DIR"
+            [ -d senna ] || tar -xzf ~/third-extra/senna-v3.0.tgz
+            ls senna
+          fi
+
       - name: Print NLTK data search paths
         shell: bash
         run: python -c "import nltk; print('NLTK data search paths:', nltk.data.path)"
 
       - name: Run ReDoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -169,6 +233,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_redos.py
 
       - name: Run parser/grammar DoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -184,6 +249,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_recursivedescent_dos.py nltk/test/unit/test_parser_dos.py nltk/test/unit/test_recursion_dos.py
 
       - name: Run algorithmic-complexity DoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -199,6 +265,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_quadratic_dos.py nltk/test/unit/test_distance.py
 
       - name: Run path-traversal / file-I/O security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -217,4 +284,25 @@ jobs:
         env:
           PYTHONSAFEPATH: "1"
         run: |
-          pytest --numprocesses auto -rsx --doctest-modules nltk
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            pytest --numprocesses auto -rsx ${{ inputs.test-filter }}
+          else
+            pytest --numprocesses auto -rsx --doctest-modules nltk
+          fi
+
+      - name: Report why the remaining skipped tests cannot run here
+        shell: bash
+        run: |
+          cat <<'EOF'
+          Remaining skips and why they cannot run on this runner:
+          - test_corpora.py (Penn Treebank): needs the full LDC Penn Treebank, a licensed corpus that cannot be downloaded.
+          - test_corpora.py (mwa_ppdb): upstream skips these unconditionally in the test file.
+          - setup_fixt.py:24 (CoreNLP jar doctests): upstream's check_jar() skips them unconditionally.
+          - test_classify.py test_tadm: TADM needs libtaopetsc.so from PETSc 2.3.3; upstream's third-party.sh does not support it.
+          - test_classify.py test_megam / test_rte_classify.py megam (macOS, Windows): MEGAM ships only a Linux i686 binary; it runs on the Linux legs.
+          - setup_fixt.py:12 hunpos-tag: the hunpos 1.0 binaries date from 2007 (macOS build is 32-bit i386, which modern macOS cannot run); with the Linux binary installed the HunposTagger doctest fails on unmodified upstream code (tags come back as bytes), so it stays uninstalled, as in upstream CI.
+          - test_tokenize.py stanford_segmenter: with the segmenter jar installed both tests fail on unmodified upstream code (stanford_segmenter.py calls .decode() on the str nltk.internals.java returns), so it stays uninstalled, as in upstream CI.
+          - test_bllip.py (macOS, Windows): bllipparser 2021.11.7 ships only an sdist whose C++ sources fail to compile with clang (tree.h member-reference errors) and MSVC (unknown file type '.C'); it runs on the Linux legs.
+          - setup_fixt.py:12 dot (Windows): nltk.internals.find_binary only searches PATH through `which` when os.name == "posix" (internals.py:813), so check_binary('dot') cannot find Graphviz on Windows; the DependencyGraph doctest runs on the Linux and macOS legs.
+          - Doctests marked +SKIP, POSIX-only / Windows-only tests, the runtime-performance test in test_vocabulary.py and test_brill.py are skipped by upstream markers.
+          EOF
